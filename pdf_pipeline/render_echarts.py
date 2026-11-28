@@ -50,7 +50,7 @@ p{margin:0;color:#465970;font-size:14px}
 <script>__ECHARTS_RUNTIME__</script>
 <script>
 (() => {
-  const {nodes, edges, categories} = __GRAPH_DATA__;
+  const {nodes, edges, categories, core} = __GRAPH_DATA__;
   document.getElementById('instructions').textContent =
     `${nodes.length} 个实体 · ${edges.length} 条关系。滚轮缩放，拖动画布，点击节点查看邻接关系。`;
   const legend = document.getElementById('legend');
@@ -66,19 +66,29 @@ p{margin:0;color:#465970;font-size:14px}
     tooltip: {renderMode: 'richText', formatter: item => item.name},
     series: [{
       type: 'graph',
-      // Force-directed coordinates are computed by Python before this page loads.
-      layout: 'none',
+      // The full graph uses precomputed positions. The core view refines its initial positions live.
+      layout: core ? 'force' : 'none',
+      force: core ? {initLayout: 'none', layoutAnimation: true, repulsion: [140, 420],
+                     gravity: 0.085, edgeLength: [85, 165], friction: 0.62} : undefined,
+      draggable: core,
+      edgeSymbol: core ? ['none', 'arrow'] : ['none', 'none'],
+      edgeSymbolSize: 7,
       data: nodes,
       links: edges,
       categories,
       roam: true,
+      zoom: core ? 0.68 : 1,
       scaleLimit: {min: 0.5, max: 20},
       nodeScaleRatio: 0.65,
       selectedMode: 'multiple',
-      label: {show: false},
+      label: {show: core, position: 'right', fontSize: 12, color: '#24364d',
+              width: 130, overflow: 'truncate'},
+      labelLayout: {hideOverlap: true},
+      edgeLabel: {show: false},
       select: {itemStyle: {borderWidth: 2, borderColor: '#0f172a', opacity: 1}},
-      emphasis: {focus: 'none', label: {show: true, position: 'top'}},
-      lineStyle: {color: '#7890aa', width: 0.7, opacity: 0.32}
+      emphasis: {focus: 'none', label: {show: true, position: 'top'},
+                 lineStyle: {color: '#355575', width: 2, opacity: 0.95}},
+      lineStyle: {color: '#617d9d', width: core ? 1 : 0.7, opacity: core ? 0.24 : 0.32}
     }]
   });
   const neighbors = nodes.map(() => new Set());
@@ -140,7 +150,20 @@ def force_positions(graph):
     return positioned
 
 
-def convert(document):
+def core_subgraph(entities, facts, limit):
+    topology = nx.MultiGraph()
+    order = {entity["id"]: index for index, entity in enumerate(entities)}
+    topology.add_nodes_from(order)
+    topology.add_edges_from((fact["subject_id"], fact["object_id"]) for fact in facts)
+    largest = max(nx.connected_components(topology),
+                  key=lambda ids: (len(ids), -min(order[node] for node in ids)))
+    ranked = sorted(largest, key=lambda node: (-topology.degree(node), order[node]))
+    selected = set(ranked[:limit])
+    return ([entity for entity in entities if entity["id"] in selected],
+            [fact for fact in facts if fact["subject_id"] in selected and fact["object_id"] in selected])
+
+
+def convert(document, *, core=False):
     entities = document["entities"]
     facts = document["facts"] if "facts" in document else document["relations"]
     if not entities:
@@ -148,6 +171,12 @@ def convert(document):
     by_id = {entity["id"]: index for index, entity in enumerate(entities)}
     if len(by_id) != len(entities):
         raise ValueError("duplicate entity IDs")
+    for fact in facts:
+        if fact["subject_id"] not in by_id or fact["object_id"] not in by_id:
+            raise ValueError("relation references an unknown entity")
+    if core:
+        entities, facts = core_subgraph(entities, facts, 200)
+        by_id = {entity["id"]: index for index, entity in enumerate(entities)}
     categories = {}
     graph = nx.Graph()
     graph.add_nodes_from(range(len(entities)))
@@ -170,15 +199,19 @@ def convert(document):
         x, y = positions[index]
         nodes.append({"name": entity["canonical_name"], "id": str(index), "category": category["index"],
                       "x": x, "y": y, "symbolSize": min(19, 4 + 2 * sqrt(graph.degree(index)))})
-    return {"nodes": nodes, "edges": edges, "categories": list(categories.values())}
+    return {"nodes": nodes, "edges": edges, "categories": list(categories.values()), "core": core}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("graph", type=Path)
-    parser.add_argument("-o", "--output", type=Path, default=Path("graph-echarts.html"))
+    parser.add_argument("--core", action="store_true",
+                        help="keep the top 200 degree-ranked nodes in the largest connected component")
+    parser.add_argument("-o", "--output", type=Path)
     parser.add_argument("--echarts-js", type=Path, help="local ECharts 5 JavaScript file for offline generation")
     args = parser.parse_args()
+    if args.output is None:
+        args.output = Path("graph-echarts-core.html" if args.core else "graph-echarts.html")
     if args.output.resolve() == args.graph.resolve() or (
         args.echarts_js and args.output.resolve() == args.echarts_js.resolve()
     ):
@@ -191,7 +224,7 @@ def main():
                 runtime = response.read().decode("utf-8")
         # Escape HTML script terminators in the embedded runtime and untrusted graph data.
         runtime = runtime.replace("</script", r"<\/script")
-        graph = convert(json.loads(args.graph.read_bytes()))
+        graph = convert(json.loads(args.graph.read_bytes()), core=args.core)
         payload = json.dumps(graph, ensure_ascii=True, separators=(",", ":")).replace("<", r"\u003c")
         output = PAGE.replace("__GRAPH_DATA__", payload).replace("__ECHARTS_RUNTIME__", runtime, 1)
         args.output.write_text(output, encoding="utf-8")
